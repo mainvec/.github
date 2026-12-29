@@ -1,0 +1,197 @@
+name: Go CI
+
+# Reusable Go CI workflow supporting single-module and multi-module repositories.
+# Call from a repo with:
+#   jobs:
+#     go:
+#       uses: mainvec/.github/.github/workflows/go-ci.yml@v1
+#       with:
+#         runs_on: '["self-hosted", "linux", "x64"]' # omit on public repos to use ubuntu-latest
+#         min_go_version: '1.25'                     # 1.26 default for apps; 1.25 for public libraries
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: JSON array of runner labels (default ubuntu-latest; always use ubuntu-latest on public repos)
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+      go_version:
+        description: Go toolchain version to run CI with (org recommended default)
+        required: false
+        type: string
+        default: '1.27.5'
+      min_go_version:
+        description: Minimum allowed Go version in go.mod (apps 1.26, public libs 1.25; set empty to skip)
+        required: false
+        type: string
+        default: '1.26'
+      modules:
+        description: "'auto' (discover go.mod files) or a JSON array of module paths (e.g. '[\"core\",\"cli\"]')"
+        required: false
+        type: string
+        default: 'auto'
+      exclude_paths:
+        description: Space-separated relative paths to exclude from gofmt and auto module discovery
+        required: false
+        type: string
+        default: ''
+      run_race:
+        description: Run go test -race -short ./...
+        required: false
+        type: boolean
+        default: true
+      run_golangci_lint:
+        description: Run golangci-lint automatically when a .golangci.yml/.golangci.yaml config exists
+        required: false
+        type: boolean
+        default: true
+      cache:
+        description: Enable setup-go module cache (leave false on self-hosted runners)
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  go-ci:
+    name: Go (gofmt, version floor, build, vet, test)
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache: ${{ inputs.cache }}
+
+      - name: Check gofmt
+        shell: bash
+        env:
+          EXCLUDE_PATHS: ${{ inputs.exclude_paths }}
+        run: |
+          set -euo pipefail
+          find_args=(. -name '*.go' -not -path './.git/*' -not -path '*/vendor/*' -not -path '*/node_modules/*')
+          for p in $EXCLUDE_PATHS; do
+            clean="${p#./}"
+            clean="${clean%/}"
+            find_args+=(-not -path "./${clean}" -not -path "./${clean}/*")
+          done
+          unformatted=$(find "${find_args[@]}" -print0 | xargs -0 gofmt -l)
+          if [ -n "$unformatted" ]; then
+            echo "::error::The following Go files are not formatted with gofmt (run 'gofmt -w .'):"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Resolve Go modules and check min_go_version
+        id: modules
+        shell: bash
+        env:
+          MODULES_INPUT: ${{ inputs.modules }}
+          EXCLUDE_PATHS: ${{ inputs.exclude_paths }}
+          MIN_GO: ${{ inputs.min_go_version }}
+        run: |
+          set -euo pipefail
+          modules_list=$(python3 - <<'PY'
+          import json, os, sys
+
+          inp = os.environ["MODULES_INPUT"].strip()
+          excludes = [p.strip().strip("./").rstrip("/") for p in os.environ["EXCLUDE_PATHS"].split() if p.strip()]
+
+          def excluded(rel):
+              rel = rel.strip("./").rstrip("/")
+              for e in excludes:
+                  if rel == e or rel.startswith(e + "/"):
+                      return True
+              return False
+
+          if inp != "auto":
+              mods = json.loads(inp)
+          else:
+              mods = []
+              for root, dirs, files in os.walk("."):
+                  dirs[:] = [d for d in dirs if d not in (".git", "vendor", "node_modules", ".vite", "dist")]
+                  rel = os.path.relpath(root, ".")
+                  if rel != "." and excluded(rel):
+                      dirs[:] = []
+                      continue
+                  if "go.mod" in files:
+                      mods.append(rel)
+              mods.sort()
+
+          print("\n".join(mods))
+          PY
+          )
+
+          if [ -z "$modules_list" ]; then
+            echo "::error::No Go modules found (checked modules='${MODULES_INPUT}')"
+            exit 1
+          fi
+
+          echo "Discovered Go modules:"
+          echo "$modules_list"
+
+          if [ -n "$MIN_GO" ]; then
+            fail=0
+            while IFS= read -r mod; do
+              [ -z "$mod" ] && continue
+              gomod="${mod}/go.mod"
+              ver=$(awk '/^go[[:space:]]+[0-9]+\.[0-9]+/ {print $2; exit}' "$gomod")
+              if [ -z "$ver" ]; then
+                echo "::error file=${gomod}::Missing 'go X.Y' directive"
+                fail=1
+                continue
+              fi
+              lowest=$(printf '%s\n%s\n' "$MIN_GO" "$ver" | sort -V | head -n 1)
+              if [ "$lowest" != "$MIN_GO" ]; then
+                echo "::error file=${gomod}::go version ${ver} is below required minimum ${MIN_GO}"
+                fail=1
+              fi
+            done <<< "$modules_list"
+            if [ "$fail" -ne 0 ]; then
+              exit "$fail"
+            fi
+          fi
+
+          {
+            echo "list<<EOF"
+            echo "$modules_list"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          has_lint_cfg=false
+          if [ -f ".golangci.yml" ] || [ -f ".golangci.yaml" ]; then
+            has_lint_cfg=true
+          fi
+          echo "has_root_lint_cfg=${has_lint_cfg}" >> "$GITHUB_OUTPUT"
+
+      - name: Build, vet, and test each module
+        shell: bash
+        env:
+          RUN_RACE: ${{ inputs.run_race }}
+          MODULES_LIST: ${{ steps.modules.outputs.list }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r mod; do
+            [ -z "$mod" ] && continue
+            echo "::group::Module ${mod}"
+            (
+              cd "$mod"
+              go build ./...
+              go vet ./...
+              go test -short ./...
+              if [ "$RUN_RACE" = "true" ]; then
+                go test -race -short ./...
+              fi
+            )
+            echo "::endgroup::"
+          done <<< "$MODULES_LIST"
+
+      - name: Run golangci-lint (when .golangci.yml is present at repo root)
+        if: inputs.run_golangci_lint && steps.modules.outputs.has_root_lint_cfg == 'true'
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: latest

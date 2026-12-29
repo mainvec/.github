@@ -1,0 +1,284 @@
+name: License and Vulnerability Check
+
+# Fail-closed OSS license allowlist and vulnerability scanner for Go and Node projects.
+# - Runs actions/dependency-review-action on PUBLIC repos only (avoids 403 on private repos
+#   without GitHub Advanced Security).
+# - Runs govulncheck + go-licenses (Go) and SPDX lockfile license check + npm audit (Node)
+#   on BOTH public and private repos.
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: JSON array of runner labels (default ubuntu-latest; always use ubuntu-latest on public repos)
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+      go_version:
+        description: Go toolchain version
+        required: false
+        type: string
+        default: '1.27.5'
+      node_version:
+        description: Node.js version
+        required: false
+        type: string
+        default: '22'
+      allowed_licenses:
+        description: Comma-separated SPDX license IDs allowed without exception
+        required: false
+        type: string
+        default: 'MIT,MIT-0,Apache-2.0,BSD-2-Clause,BSD-3-Clause,ISC,Zlib,0BSD,Unlicense,CC0-1.0,BlueOak-1.0.0,OFL-1.1,MPL-2.0'
+      exceptions_file:
+        description: Optional repo-relative YAML file listing reviewed per-package license exceptions
+        required: false
+        type: string
+        default: '.license-exceptions.yaml'
+      exclude_paths:
+        description: Space-separated relative paths to exclude from auto-discovery
+        required: false
+        type: string
+        default: ''
+      run_vuln_check:
+        description: Run govulncheck (Go) and npm audit (Node)
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  dependency-review:
+    name: Dependency review (public repos)
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    if: github.event_name == 'pull_request' && github.event.repository.private == false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          allow-licenses: ${{ inputs.allowed_licenses }}
+          fail-on-severity: high
+
+  license-and-vuln:
+    name: OSS license allowlist & vulnerability check
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Detect Go modules and Node projects
+        id: detect
+        shell: bash
+        env:
+          EXCLUDE_PATHS: ${{ inputs.exclude_paths }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+
+          excludes = [p.strip().strip("./").rstrip("/") for p in os.environ["EXCLUDE_PATHS"].split() if p.strip()]
+          def excluded(rel):
+              rel = rel.strip("./").rstrip("/")
+              return any(rel == e or rel.startswith(e + "/") for e in excludes)
+
+          go_mods, node_dirs = [], []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", "vendor", "node_modules", ".vite", "dist")]
+              rel = os.path.relpath(root, ".")
+              if rel != "." and excluded(rel):
+                  dirs[:] = []
+                  continue
+              if "go.mod" in files:
+                  go_mods.append(rel)
+              if "package-lock.json" in files:
+                  node_dirs.append(rel)
+
+          go_mods.sort()
+          node_dirs.sort()
+          print(f"has_go={'true' if go_mods else 'false'}")
+          print(f"has_node={'true' if node_dirs else 'false'}")
+          print("go_mods<<EOF")
+          print("\n".join(go_mods))
+          print("EOF")
+          print("node_dirs<<EOF")
+          print("\n".join(node_dirs))
+          print("EOF")
+          PY
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.detect.outputs.has_go == 'true'
+        with:
+          go-version: ${{ inputs.go_version }}
+          cache: false
+
+      - name: Check Go licenses and vulnerabilities
+        if: steps.detect.outputs.has_go == 'true'
+        shell: bash
+        env:
+          GO_MODS: ${{ steps.detect.outputs.go_mods }}
+          ALLOWED_LICENSES: ${{ inputs.allowed_licenses }}
+          EXCEPTIONS_FILE: ${{ inputs.exceptions_file }}
+          RUN_VULN: ${{ inputs.run_vuln_check }}
+        run: |
+          set -euo pipefail
+          go install github.com/google/go-licenses/v2@latest
+          if [ "$RUN_VULN" = "true" ]; then
+            go install golang.org/x/vuln/cmd/govulncheck@latest
+          fi
+
+          REPO_ROOT="$(pwd)"
+          EXCEPTIONS_PATH="${REPO_ROOT}/${EXCEPTIONS_FILE}"
+
+          cat <<'PY' > /tmp/check_go_licenses.py
+          import os, re, sys
+
+          allowed = {x.strip() for x in os.environ["ALLOWED"].split(",") if x.strip()}
+          exceptions = set()
+          exc_path = os.environ["EXCEPTIONS_PATH"]
+          if os.path.isfile(exc_path):
+              with open(exc_path) as f:
+                  for line in f:
+                      m = re.match(r"^\s*-\s*package:\s*['\"]?([^'\"#\s]+)", line)
+                      if m:
+                          exceptions.add(m.group(1))
+
+          violations = []
+          for raw in sys.stdin:
+              parts = [p.strip() for p in raw.split(",")]
+              if len(parts) < 3:
+                  continue
+              pkg, _url, lic = parts[0], parts[1], parts[2]
+              if lic in allowed:
+                  continue
+              if any(pkg == e or pkg.startswith(e + "/") for e in exceptions):
+                  continue
+              violations.append((pkg, lic))
+
+          if violations:
+              print("::error::Disallowed Go dependency licenses detected (add reviewed entry to .license-exceptions.yaml or replace dependency):")
+              for pkg, lic in violations:
+                  print(f"  - {pkg}: {lic}")
+              sys.exit(1)
+          print("All Go dependencies comply with the license allowlist.")
+          PY
+
+          while IFS= read -r mod; do
+            [ -z "$mod" ] && continue
+            echo "::group::Go license & vuln check (${mod})"
+            (
+              cd "$mod"
+              go-licenses report ./... | EXCEPTIONS_PATH="$EXCEPTIONS_PATH" ALLOWED="$ALLOWED_LICENSES" python3 /tmp/check_go_licenses.py
+              if [ "$RUN_VULN" = "true" ]; then
+                govulncheck ./...
+              fi
+            )
+            echo "::endgroup::"
+          done <<< "$GO_MODS"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.detect.outputs.has_node == 'true'
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Check Node lockfile licenses and vulnerabilities
+        if: steps.detect.outputs.has_node == 'true'
+        shell: bash
+        env:
+          NODE_DIRS: ${{ steps.detect.outputs.node_dirs }}
+          ALLOWED_LICENSES: ${{ inputs.allowed_licenses }}
+          EXCEPTIONS_FILE: ${{ inputs.exceptions_file }}
+          RUN_VULN: ${{ inputs.run_vuln_check }}
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$(pwd)"
+          EXCEPTIONS_PATH="${REPO_ROOT}/${EXCEPTIONS_FILE}"
+
+          cat <<'JS' > /tmp/check_node_licenses.js
+          const fs = require('fs');
+
+          const allowed = new Set(process.env.ALLOWED.split(',').map(s => s.trim()).filter(Boolean));
+          const exceptions = new Set();
+          if (fs.existsSync(process.env.EXCEPTIONS_PATH)) {
+            for (const line of fs.readFileSync(process.env.EXCEPTIONS_PATH, 'utf8').split('\n')) {
+              const m = line.match(/^\s*-\s*package:\s*['"]?([^'"#\s]+)/);
+              if (m) exceptions.add(m[1]);
+            }
+          }
+
+          function tokenize(expr) {
+            return expr.replace(/\(/g, ' ( ').replace(/\)/g, ' ) ').trim().split(/\s+/).filter(Boolean);
+          }
+          function evalSpdx(expr) {
+            if (!expr || typeof expr !== 'string') return false;
+            const tokens = tokenize(expr);
+            let idx = 0;
+            function parseOr() {
+              let val = parseAnd();
+              while (tokens[idx] === 'OR') {
+                idx++;
+                const rhs = parseAnd();
+                val = val || rhs;
+              }
+              return val;
+            }
+            function parseAnd() {
+              let val = parseAtom();
+              while (tokens[idx] === 'AND') {
+                idx++;
+                const rhs = parseAtom();
+                val = val && rhs;
+              }
+              return val;
+            }
+            function parseAtom() {
+              if (tokens[idx] === '(') {
+                idx++;
+                const val = parseOr();
+                if (tokens[idx] === ')') idx++;
+                return val;
+              }
+              const tok = tokens[idx++] || '';
+              if (tokens[idx] === 'WITH') {
+                idx += 2;
+              }
+              return allowed.has(tok);
+            }
+            try {
+              return parseOr();
+            } catch {
+              return false;
+            }
+          }
+
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const packages = lock.packages || {};
+          const violations = [];
+          for (const [pkgPath, meta] of Object.entries(packages)) {
+            if (!pkgPath || !meta || meta.link) continue;
+            const name = pkgPath.split('node_modules/').pop();
+            if (exceptions.has(name)) continue;
+            const lic = typeof meta.license === 'string' ? meta.license : (meta.license && meta.license.type) || 'UNKNOWN';
+            if (!evalSpdx(lic)) {
+              violations.push(`${name}@${meta.version || '?'}: ${lic}`);
+            }
+          }
+          if (violations.length > 0) {
+            console.error('::error::Disallowed npm dependency licenses detected (add reviewed entry to .license-exceptions.yaml or replace dependency):');
+            for (const v of violations) console.error('  - ' + v);
+            process.exit(1);
+          }
+          console.log('All npm dependencies comply with the license allowlist.');
+          JS
+
+          while IFS= read -r dir; do
+            [ -z "$dir" ] && continue
+            echo "::group::Node license & vuln check (${dir})"
+            (
+              cd "$dir"
+              EXCEPTIONS_PATH="$EXCEPTIONS_PATH" ALLOWED="$ALLOWED_LICENSES" node /tmp/check_node_licenses.js
+              if [ "$RUN_VULN" = "true" ]; then
+                npm audit --omit=dev --audit-level=high
+              fi
+            )
+            echo "::endgroup::"
+          done <<< "$NODE_DIRS"
