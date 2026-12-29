@@ -194,4 +194,4 @@ jobs:
         if: inputs.run_golangci_lint && steps.modules.outputs.has_root_lint_cfg == 'true'
         uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
-          version: latest
+          version: v2.16.0
