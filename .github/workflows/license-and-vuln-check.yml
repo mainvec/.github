@@ -126,9 +126,9 @@ jobs:
           RUN_VULN: ${{ inputs.run_vuln_check }}
         run: |
           set -euo pipefail
-          go install github.com/google/go-licenses/v2@latest
+          go install github.com/google/go-licenses/v2@v2.0.1
           if [ "$RUN_VULN" = "true" ]; then
-            go install golang.org/x/vuln/cmd/govulncheck@latest
+            go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           fi
 
           REPO_ROOT="$(pwd)"
