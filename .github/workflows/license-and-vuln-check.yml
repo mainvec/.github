@@ -43,6 +43,11 @@ on:
         required: false
         type: boolean
         default: true
+      run_dependency_review:
+        description: Run actions/dependency-review-action on public repos with GitHub Dependency Graph enabled
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -52,7 +57,7 @@ jobs:
   dependency-review:
     name: Dependency review (public repos)
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    if: github.event_name == 'pull_request' && github.event.repository.private == false
+    if: inputs.run_dependency_review && github.event_name == 'pull_request' && github.event.repository.private == false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
