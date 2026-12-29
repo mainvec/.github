@@ -1,0 +1,100 @@
+name: Node UI CI
+
+# Reusable frontend CI workflow for Vue 3 + Vite + Tailwind CSS (TypeScript) apps.
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        description: JSON array of runner labels (default ubuntu-latest; always use ubuntu-latest on public repos)
+        required: false
+        type: string
+        default: '["ubuntu-latest"]'
+      node_version:
+        description: Node.js LTS version
+        required: false
+        type: string
+        default: '22'
+      working_directory:
+        description: Directory containing package.json
+        required: false
+        type: string
+        default: '.'
+      typecheck_command:
+        description: Type-check command (set empty to skip)
+        required: false
+        type: string
+        default: 'npm run type-check'
+      test_command:
+        description: Unit test command (set empty to skip)
+        required: false
+        type: string
+        default: 'npm test'
+      build_command:
+        description: Build command (set empty to skip)
+        required: false
+        type: string
+        default: 'npm run build'
+      e2e_command:
+        description: Optional Playwright E2E command (leave empty to skip)
+        required: false
+        type: string
+        default: ''
+      e2e_browsers:
+        description: Space-separated Playwright browsers to install when e2e_command is set
+        required: false
+        type: string
+        default: 'chromium webkit'
+      e2e_artifact_path:
+        description: Relative path under working_directory uploaded on E2E failure
+        required: false
+        type: string
+        default: 'test-results/'
+
+permissions:
+  contents: read
+
+jobs:
+  node-ui-ci:
+    name: UI (${{ inputs.working_directory }})
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node_version }}
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check
+        if: inputs.typecheck_command != ''
+        run: ${{ inputs.typecheck_command }}
+
+      - name: Unit tests
+        if: inputs.test_command != ''
+        run: ${{ inputs.test_command }}
+
+      - name: Build
+        if: inputs.build_command != ''
+        run: ${{ inputs.build_command }}
+
+      - name: Install Playwright browsers
+        if: inputs.e2e_command != ''
+        run: npx playwright install ${{ inputs.e2e_browsers }}
+
+      - name: E2E tests
+        if: inputs.e2e_command != ''
+        run: ${{ inputs.e2e_command }}
+
+      - name: Upload E2E failure artifacts
+        if: failure() && inputs.e2e_command != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ui-e2e-results
+          path: ${{ inputs.working_directory }}/${{ inputs.e2e_artifact_path }}
+          retention-days: 7
+          if-no-files-found: ignore
