@@ -135,7 +135,7 @@ jobs:
           EXCEPTIONS_PATH="${REPO_ROOT}/${EXCEPTIONS_FILE}"
 
           cat <<'PY' > /tmp/check_go_licenses.py
-          import os, re, sys
+          import os, re, subprocess, sys
 
           allowed = {x.strip() for x in os.environ["ALLOWED"].split(",") if x.strip()}
           exceptions = set()
@@ -147,6 +147,22 @@ jobs:
                       if m:
                           exceptions.add(m.group(1))
 
+          # The repository's own modules: go-licenses reports their packages too, as
+          # "Unknown" when the repository's LICENSE is not a recognized open-source one.
+          repo_root = os.environ["REPO_ROOT"]
+          own_modules = set()
+          tracked = subprocess.run(
+              ["git", "-C", repo_root, "ls-files", "-z", "--", "go.mod", "*/go.mod"],
+              check=True, capture_output=True, text=True,
+          ).stdout.split("\0")
+          for path in filter(None, tracked):
+              if {"vendor", "third_party", "node_modules", "testdata"} & set(path.split("/")):
+                  continue
+              with open(os.path.join(repo_root, path)) as f:
+                  m = re.search(r"^module\s+[\"`]?([^\s\"`]+)", f.read(), re.M)
+              if m:
+                  own_modules.add(m.group(1))
+
           violations = []
           for raw in sys.stdin:
               parts = [p.strip() for p in raw.split(",")]
@@ -154,6 +170,9 @@ jobs:
                   continue
               pkg, _url, lic = parts[0], parts[1], parts[2]
               if lic in allowed:
+                  continue
+              # Only "Unknown" is skipped, so disallowed code copied into the repo still fails.
+              if lic == "Unknown" and any(pkg == m or pkg.startswith(m + "/") for m in own_modules):
                   continue
               if any(pkg == e or pkg.startswith(e + "/") for e in exceptions):
                   continue
@@ -172,7 +191,7 @@ jobs:
             echo "::group::Go license & vuln check (${mod})"
             (
               cd "$mod"
-              go-licenses report ./... | EXCEPTIONS_PATH="$EXCEPTIONS_PATH" ALLOWED="$ALLOWED_LICENSES" python3 /tmp/check_go_licenses.py
+              go-licenses report ./... | REPO_ROOT="$REPO_ROOT" EXCEPTIONS_PATH="$EXCEPTIONS_PATH" ALLOWED="$ALLOWED_LICENSES" python3 /tmp/check_go_licenses.py
               if [ "$RUN_VULN" = "true" ]; then
                 govulncheck ./...
               fi
