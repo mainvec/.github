@@ -91,3 +91,27 @@ jobs:
             echo "::error::Do not edit CHANGELOG.md in feature/fix/perf PRs; changelogs are generated at release time (use a 'chore(release):' PR for release notes)."
             exit 1
           fi
+
+      - name: Check for AI attribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BODY: ${{ github.event_name == 'pull_request' && github.event.pull_request.body || '' }}
+          REPO: ${{ github.repository }}
+          PR_NUM: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          tools='(claude|github copilot|copilot|gemini|antigravity|codex|chatgpt|cursor)'
+          patterns="^[^[:alnum:]]*generated (with|by) \[?${tools}"
+          patterns+="|^co-authored-by:.*@(anthropic|openai|cursor)\.com>"
+          patterns+="|^co-authored-by: *(claude code|copilot|gemini|antigravity|codex|chatgpt|cursor)"
+          patterns+="|^claude-session:"
+          commits=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/pulls/${PR_NUM}/commits?per_page=100" \
+            | python3 -c 'import json,sys; print("\n".join(c["commit"]["message"] for c in json.load(sys.stdin)))')
+          if found=$(LC_ALL=C grep -aEi "$patterns" <<<"${BODY}"$'\n'"${commits}"); then
+            echo "::error::Remove AI attribution from the PR description and commit messages (amend or rebase to fix commits):"
+            echo "$found"
+            exit 1
+          fi

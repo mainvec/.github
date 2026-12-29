@@ -9,7 +9,7 @@ Organization defaults and reusable GitHub Actions workflows for every `mainvec` 
 
 | Workflow | Purpose | Default Runner |
 | :--- | :--- | :--- |
-| `pr-title.yml@v1` | Enforces Conventional Commit PR titles, issue refs (`#NNN`), `Closes #NNN` warning, and optional non-release `CHANGELOG.md` edit guard | `["ubuntu-latest"]` |
+| `pr-title.yml@v1` | Enforces Conventional Commit PR titles, issue refs (`#NNN`), `Closes #NNN` warning, no AI attribution in the description or commits, and optional non-release `CHANGELOG.md` edit guard | `["ubuntu-latest"]` |
 | `plan-lint.yml@v1` | Validates `plans/NNN-slug.md` naming and issue headers (skips `README.md` & `TEMPLATE.md`) | `["ubuntu-latest"]` |
 | `go-ci.yml@v1` | Multi-module Go CI: `gofmt`, `min_go_version` floor check, `go build`, `go vet`, `go test -short`, optional `-race`, and automatic `golangci-lint` when `.golangci.yml` exists | `["ubuntu-latest"]` |
 | `node-ui-ci.yml@v1` | Node/Vue/Vite/Tailwind CI: `npm ci`, type-check, unit tests, build, and optional Playwright E2E | `["ubuntu-latest"]` |
